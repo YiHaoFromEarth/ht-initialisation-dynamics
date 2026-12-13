@@ -222,15 +222,15 @@ __marimo__/
 Thumbs.db
 desktop.ini
 
-# Datasets and Weights
+# Datasets, results, and documents
 data/
-*.pth
+results/
+docs/
 
 # Old Code and Results
-old_code/
-old_results/
+archive/
 
-# VSCode stuff
+# VSCode configuration
 .vscode/
 
 # LaTeX intermediate files and output
@@ -247,10 +247,7 @@ old_results/
 
 # Misc
 .rsync-exclude
-*.pbs
-*.sh
-**/checkpoints
-*.parquet
+models/
 
 # pixi environments
 .pixi/*
