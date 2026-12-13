@@ -254,33 +254,57 @@ def optimizer_factory(optimizer_class, model_params, **kwargs):
         return None
 
 
-def init_heavy_tailed(tensor, alpha, g, seed_offset=0, seed=0, cutoff_bound=None):
+def init_heavy_tailed(
+    tensor,
+    alpha,
+    g,
+    seed_offset=0,
+    seed=0,
+    cutoff_bound=None,
+    max_chunk_elements=5_000_000,
+):
     """
-    Overwrites a tensor's data with heavy-tailed weights using per-layer seeds,
-    with an optional upper bound for truncation.
+    Overwrites a tensor's data with heavy-tailed weights using per-layer seeds.
+    Automatically slices massive linear layers (like VGG-11 fc1) into manageable chunks
+    to prevent SciPy levy_stable from consuming gigabytes of temporary memory.
     """
     with torch.no_grad():
-        # 1. Calculate the effective N based on tensor shape
         if tensor.dim() == 4:  # Conv layer
             n_eff = tensor.shape[1] * tensor.shape[2] * tensor.shape[3]
         else:  # Linear layer
             n_eff = (tensor.shape[0] * tensor.shape[1]) ** 0.5
 
-        # 2. Localized Seed: ensures unique outlier placement per layer
         local_rng = np.random.RandomState(seed + seed_offset)
-
-        # 3. Generate stable samples with the local RNG
         scale = g / (2 * n_eff) ** (1 / alpha)
-        samples = levy_stable.rvs(
-            alpha, 0, scale=scale, size=tensor.shape, random_state=local_rng
-        )
 
-        # 3.5. Enforce the mathematical firewall if specified
-        if cutoff_bound is not None:
-            samples = np.clip(samples, -cutoff_bound, cutoff_bound)
+        total_elements = tensor.numel()
 
-        # 4. Copy to PyTorch
-        tensor.copy_(torch.from_numpy(samples).float())
+        # If tensor is small (e.g. conv layers), initialize directly
+        if total_elements <= max_chunk_elements:
+            samples = levy_stable.rvs(
+                alpha, 0, scale=scale, size=tensor.shape, random_state=local_rng
+            )
+            if cutoff_bound is not None:
+                samples = np.clip(samples, -cutoff_bound, cutoff_bound)
+            tensor.copy_(torch.from_numpy(samples).float())
+        else:
+            # Sliced initialization for massive matrices (e.g. fc1: 4096 x 25088)
+            rows = tensor.shape[0]
+            cols = tensor.shape[1]
+            rows_per_chunk = max(1, max_chunk_elements // cols)
+
+            for r_start in range(0, rows, rows_per_chunk):
+                r_end = min(r_start + rows_per_chunk, rows)
+                chunk_shape = (r_end - r_start, cols)
+
+                samples_chunk = levy_stable.rvs(
+                    alpha, 0, scale=scale, size=chunk_shape, random_state=local_rng
+                )
+                if cutoff_bound is not None:
+                    samples_chunk = np.clip(samples_chunk, -cutoff_bound, cutoff_bound)
+
+                tensor[r_start:r_end].copy_(torch.from_numpy(samples_chunk).float())
+                del samples_chunk
 
 
 def apply_heavy_tailed_init(model, alpha, g, seed=0, cutoff_bound=None):
@@ -319,10 +343,7 @@ def apply_heavy_tailed_init_class_il(model, alpha, g, seed=0, cutoff_bound=None)
         weight_idx = 0
         for name, module in model.named_modules():
             # Apply to hidden Conv and Linear layers, skipping classifier
-            if (
-                isinstance(module, (nn.Conv2d, nn.Linear))
-                and "classifier" not in name
-            ):
+            if isinstance(module, (nn.Conv2d, nn.Linear)) and "classifier" not in name:
                 init_heavy_tailed(
                     module.weight,
                     alpha=alpha,
@@ -811,7 +832,7 @@ def save_snapshot(
     epoch_tag = f"_E{epoch}" if epoch is not None else ""
     seed_tag = f"_s{seed}" if seed is not None else ""
     file_path = (
-        output_dir / f"snapshot_A{alpha}_T{t_idx + 1:02d}{epoch_tag}{seed_tag}.pt"
+        output_dir / f"snapshot_A{alpha}_G{g}_T{t_idx + 1:02d}{epoch_tag}{seed_tag}.pt"
     )
 
     torch.save(snapshot, file_path)

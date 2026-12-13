@@ -14,37 +14,14 @@ class GPM:
         self.variance_threshold = variance_threshold
         self.global_bases = {}
 
-    def extract_representation_matrix(self, live_activations, module, max_patches=2000):
-        """Constructs representation matrix R matching the parameter input dimension."""
-        if isinstance(module, nn.Conv2d):
-            k_h, k_w = module.kernel_size
-            patches = F.unfold(
-                live_activations,
-                kernel_size=(k_h, k_w),
-                padding=module.padding,
-                stride=module.stride,
-            )  # [cite: 2]
-            c_in_k = module.in_channels * k_h * k_w
-            R = patches.transpose(0, 1).contiguous().view(c_in_k, -1)  # [cite: 2]
+    def update_basis_from_gram(self, layer_id, M, threshold=None):
+        """Computes exact eigen-decomposition on residual Gram matrix M_hat.
 
-            if R.size(1) > max_patches:
-                idx = torch.randperm(R.size(1), device=R.device)[:max_patches]
-                R = R[:, idx]
-            return R.to(torch.float32)
-
-        elif isinstance(module, nn.Linear):
-            if live_activations.dim() > 2:
-                live_activations = live_activations.flatten(start_dim=1)
-            return live_activations.T.to(torch.float32)
-
-        raise TypeError(f"Unsupported module: {type(module)}")
-
-    def update_basis(self, layer_id, module, live_activations, threshold=None):
-        """Computes SVD on isolated residual activations and appends new orthogonal bases."""
+        M is expected to be R @ R.T (shape: [d, d]).
+        """
         th = threshold if threshold is not None else self.variance_threshold
-        R = self.extract_representation_matrix(live_activations, module)
+        total_variance_sq = torch.trace(M).item()
 
-        total_variance_sq = torch.sum(R**2).item()
         if total_variance_sq < 1e-12:
             return 0, {
                 "total_variance_sq": total_variance_sq,
@@ -52,19 +29,19 @@ class GPM:
                 "residual_variance_sq": 0.0,
             }
 
-        # 1. Project out existing memory
+        # 1. Project out existing memory: M_hat = (I - P) M (I - P) where P = B @ B^T
         if layer_id in self.global_bases:
-            current_basis = self.global_bases[layer_id].to(
-                R.device, dtype=torch.float32
-            )
-            R_proj = current_basis @ (current_basis.T @ R)  # [cite: 2]
-            R_hat = R - R_proj  # [cite: 2]
-            norm_projected_sq = torch.sum(R_proj**2).item()
+            basis = self.global_bases[layer_id].to(M.device, dtype=torch.float32)
+            proj_mat = basis.T @ M @ basis
+            norm_projected_sq = torch.trace(proj_mat).item()
+
+            M_proj = basis @ (basis.T @ M)
+            M_hat = M - M_proj - M_proj.T + basis @ proj_mat @ basis.T
         else:
-            R_hat = R
+            M_hat = M
             norm_projected_sq = 0.0
 
-        residual_variance_sq = torch.sum(R_hat**2).item()
+        residual_variance_sq = max(0.0, total_variance_sq - norm_projected_sq)
         diagnostics = {
             "total_variance_sq": total_variance_sq,
             "norm_projected_sq": norm_projected_sq,
@@ -75,26 +52,94 @@ class GPM:
         if norm_projected_sq >= target_energy:
             return 0, diagnostics
 
-        # 2. SVD on Residual Space
-        U, S_vals, _ = torch.linalg.svd(R_hat, full_matrices=False)  # [cite: 2]
-        cum_residual_var = torch.cumsum(S_vals**2, dim=0)
+        # 2. Symmetric Eigen-decomposition (exact equivalent to SVD of R)
+        eigvals, eigvecs = torch.linalg.eigh(M_hat)
+
+        # eigh returns ascending order; reverse to descending
+        eigvals = torch.flip(eigvals, dims=[0])
+        eigvecs = torch.flip(eigvecs, dims=[1])
+        eigvals = torch.clamp(eigvals, min=0.0)
+
+        cum_residual_var = torch.cumsum(eigvals, dim=0)
         total_accounted_var = norm_projected_sq + cum_residual_var
 
-        satisfying_mask = total_accounted_var >= target_energy  # [cite: 2]
+        satisfying_mask = total_accounted_var >= target_energy
         k = (
-            S_vals.shape[0]
+            eigvals.shape[0]
             if not torch.any(satisfying_mask)
             else torch.where(satisfying_mask)[0][0].item() + 1
         )
-        new_basis = U[:, :k].clone().to(torch.float32)  # [cite: 2]
+        new_basis = eigvecs[:, :k].clone().to(torch.float32)
 
         # 3. Memory Update
         if layer_id not in self.global_bases:
             self.global_bases[layer_id] = new_basis
         else:
-            combined = torch.cat(
-                [self.global_bases[layer_id], new_basis], dim=1
-            )  # [cite: 2]
+            combined = torch.cat([self.global_bases[layer_id], new_basis], dim=1)
+            Q, _ = torch.linalg.qr(combined)
+            self.global_bases[layer_id] = Q
+
+        return k, diagnostics
+
+    def update_basis_from_features(self, layer_id, R, threshold=None):
+        """Computes exact basis for wide layers (d >> B) using the dual Gram matrix K = R @ R.T [B, B]."""
+        th = threshold if threshold is not None else self.variance_threshold
+        B, d = R.shape  # e.g., B=300, d=25088
+
+        # 1. Project out existing memory: R_hat = R (I - P) where P = B @ B^T
+        if layer_id in self.global_bases:
+            basis = self.global_bases[layer_id].to(R.device, dtype=torch.float32)
+            R_hat = R - (R @ basis) @ basis.T
+            norm_projected_sq = (torch.norm(R) ** 2 - torch.norm(R_hat) ** 2).item()
+        else:
+            R_hat = R
+            norm_projected_sq = 0.0
+
+        total_variance_sq = (torch.norm(R) ** 2).item()
+        residual_variance_sq = max(0.0, total_variance_sq - norm_projected_sq)
+
+        diagnostics = {
+            "total_variance_sq": total_variance_sq,
+            "norm_projected_sq": norm_projected_sq,
+            "residual_variance_sq": residual_variance_sq,
+        }
+
+        target_energy = th * total_variance_sq
+        if norm_projected_sq >= target_energy:
+            return 0, diagnostics
+
+        # 2. Dual Gram matrix: K = R_hat @ R_hat.T (shape: [B, B] = [300, 300])
+        # Only 300x300, takes < 1 MB and 0.001s to solve!
+        K = R_hat @ R_hat.T
+        eigvals, eigvecs = torch.linalg.eigh(K)
+
+        eigvals = torch.flip(eigvals, dims=[0])
+        eigvecs = torch.flip(eigvecs, dims=[1])
+        eigvals = torch.clamp(eigvals, min=0.0)
+
+        cum_residual_var = torch.cumsum(eigvals, dim=0)
+        total_accounted_var = norm_projected_sq + cum_residual_var
+
+        satisfying_mask = total_accounted_var >= target_energy
+        k = (
+            eigvals.shape[0]
+            if not torch.any(satisfying_mask)
+            else torch.where(satisfying_mask)[0][0].item() + 1
+        )
+
+        # 3. Recover left singular vectors U = R_hat.T @ V @ Sigma^-1 (shape: [d, k])
+        top_s = torch.sqrt(eigvals[:k])
+        top_v = eigvecs[:, :k]
+
+        # Basis vectors in R^d
+        new_basis = (R_hat.T @ top_v) / (top_s.unsqueeze(0) + 1e-8)
+        new_basis = new_basis.to(torch.float32)
+
+        # 4. Memory update
+        if layer_id not in self.global_bases:
+            self.global_bases[layer_id] = new_basis
+        else:
+            combined = torch.cat([self.global_bases[layer_id], new_basis], dim=1)
             Q, _ = torch.linalg.qr(combined)
             self.global_bases[layer_id] = Q
 
@@ -110,16 +155,20 @@ class GPM:
         if grad.dim() == 4:  # Conv2D: [C_out, C_in, Kh, Kw]
             c_out, c_in, k_h, k_w = grad.shape
             grad_mat = grad.view(c_out, c_in * k_h * k_w)
-            grad_proj = grad_mat - (grad_mat @ basis) @ basis.T  # [cite: 2]
+            grad_proj = grad_mat - (grad_mat @ basis) @ basis.T
             return grad_proj.view(c_out, c_in, k_h, k_w)
         elif grad.dim() == 2:  # Linear: [out_features, in_features]
-            return grad - (grad @ basis) @ basis.T  # [cite: 2]
+            return grad - (grad @ basis) @ basis.T
         return grad - basis @ (basis.T @ grad)
 
     def project_model_gradients(self, model):
         for name, param in model.named_parameters():
-            if param.grad is not None and name in self.global_bases:
-                param.grad.copy_(self.project_gradient(name, param.grad))
+            if param.grad is None:
+                continue
+
+            module_name = name.removesuffix(".weight")
+            if module_name in self.global_bases:
+                param.grad.copy_(self.project_gradient(module_name, param.grad))
 
     def get_basis_ranks(self):
         return {
@@ -128,6 +177,71 @@ class GPM:
 
     def get_total_basis_rank(self):
         return sum(self.get_basis_ranks().values())
+
+
+def compute_layer_gram_matrix(model, module, calib_images, chunk_size=64):
+    """Computes M = R @ R.T for conv layers, or returns R directly for wide linear layers."""
+    device = calib_images.device
+
+    if isinstance(module, nn.Conv2d):
+        d = module.in_channels * module.kernel_size[0] * module.kernel_size[1]
+        is_conv = True
+    elif isinstance(module, nn.Linear):
+        d = module.in_features
+        is_conv = False
+    else:
+        raise TypeError(f"Unsupported module: {type(module)}")
+
+    captured = []
+
+    def hook_fn(m, inp, outp):
+        captured.append(inp[0].detach())
+
+    handle = module.register_forward_hook(hook_fn)
+
+    with torch.no_grad():
+        if is_conv:
+            # Accumulate spatial Gram matrix M: [d, d]
+            M = torch.zeros((d, d), device=device, dtype=torch.float64)
+            for i in range(0, len(calib_images), chunk_size):
+                chunk = calib_images[i : i + chunk_size]
+                captured.clear()
+                _ = model(chunk)
+                act = captured[0]
+
+                patches = F.unfold(
+                    act,
+                    kernel_size=module.kernel_size,
+                    padding=module.padding,
+                    stride=module.stride,
+                )
+                patches_mat = (
+                    patches.permute(1, 0, 2).reshape(d, -1).to(dtype=torch.float64)
+                )
+                M.addmm_(patches_mat, patches_mat.T)
+
+                del patches, patches_mat, act
+                captured.clear()
+
+            handle.remove()
+            return M.to(torch.float32), "gram"
+
+        else:
+            # Linear layers: collect activations R [B, d]
+            # For fc1: [300, 25088] is only ~30 MB!
+            act_list = []
+            for i in range(0, len(calib_images), chunk_size):
+                chunk = calib_images[i : i + chunk_size]
+                captured.clear()
+                _ = model(chunk)
+                act = captured[0]
+                act_flat = act.flatten(start_dim=1) if act.dim() > 2 else act
+                act_list.append(act_flat)
+                captured.clear()
+
+            handle.remove()
+            R = torch.cat(act_list, dim=0)  # Shape: [B, d]
+            return R, "features"
 
 
 class CLMetricsTracker:

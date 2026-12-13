@@ -91,7 +91,7 @@ class GeneralMLP(nn.Module):
         return pre_acts
 
 
-class AlexNetCIFAR(nn.Module):
+class ReducedAlexNetCIFAR(nn.Module):
     """5-layer AlexNet architecture for CIFAR-100 adapted for Continual Learning (GPM).
 
     Supports configurable activation functions ('relu' or 'tanh').
@@ -221,11 +221,168 @@ class AlexNetCIFAR(nn.Module):
         return pre_activations
 
 
+class AlexNetCIFAR(nn.Module):
+    """5-stage (5 Conv + 2 FC + Classifier) AlexNet architecture adapted for CIFAR.
+
+    Maintains the exact hook structure for capturing layer inputs and pre-activations.
+    """
+
+    def __init__(
+        self,
+        num_classes=100,
+        activation="relu",
+        bias=False,
+        use_dropout=True,
+    ):
+        super().__init__()
+        self.bias = bias
+        self.use_dropout = use_dropout
+        self.activation_name = activation.lower()
+
+        if self.activation_name == "relu":
+            self.act = F.relu
+        elif self.activation_name == "tanh":
+            self.act = torch.tanh
+        else:
+            raise ValueError(
+                f"Unsupported activation: {activation}. Choose 'relu' or 'tanh'."
+            )
+
+        # Stage 1: Conv1 (3x32x32 -> 64x32x32 -> MaxPool 64x16x16)
+        self.conv1 = nn.Conv2d(3, 64, kernel_size=3, stride=1, padding=1, bias=bias)
+        self.drop1 = nn.Dropout(0.2) if use_dropout else nn.Identity()
+
+        # Stage 2: Conv2 (64x16x16 -> 192x16x16 -> MaxPool 192x8x8)
+        self.conv2 = nn.Conv2d(64, 192, kernel_size=3, stride=1, padding=1, bias=bias)
+        self.drop2 = nn.Dropout(0.2) if use_dropout else nn.Identity()
+
+        # Stage 3: Conv3 (192x8x8 -> 384x8x8, no pool)
+        self.conv3 = nn.Conv2d(192, 384, kernel_size=3, stride=1, padding=1, bias=bias)
+        self.drop3 = nn.Dropout(0.2) if use_dropout else nn.Identity()
+
+        # Stage 4: Conv4 (384x8x8 -> 256x8x8, no pool)
+        self.conv4 = nn.Conv2d(384, 256, kernel_size=3, stride=1, padding=1, bias=bias)
+        self.drop4 = nn.Dropout(0.2) if use_dropout else nn.Identity()
+
+        # Stage 5: Conv5 (256x8x8 -> 256x8x8 -> MaxPool 256x4x4)
+        self.conv5 = nn.Conv2d(256, 256, kernel_size=3, stride=1, padding=1, bias=bias)
+        self.drop5 = nn.Dropout(0.5) if use_dropout else nn.Identity()
+
+        # Stage 6: FC1 (256 * 4 * 4 = 4096 -> 2048)
+        self.fc1 = nn.Linear(256 * 4 * 4, 2048, bias=bias)
+        self.drop6 = nn.Dropout(0.5) if use_dropout else nn.Identity()
+
+        # Stage 7: FC2 (2048 -> 2048)
+        self.fc2 = nn.Linear(2048, 2048, bias=bias)
+        self.drop7 = nn.Dropout(0.5) if use_dropout else nn.Identity()
+
+        # Classification Head
+        self.classifier = nn.Linear(2048, num_classes, bias=True)
+        self.pool = nn.MaxPool2d(kernel_size=2, stride=2)
+
+    def forward(self, x):
+        features = self.get_features(x)
+        return self.classifier(features)
+
+    def get_features(self, x):
+        """Extracts penultimate representations (after FC2 post-activations)."""
+        x = self.drop1(self.pool(self.act(self.conv1(x))))
+        x = self.drop2(self.pool(self.act(self.conv2(x))))
+        x = self.drop3(self.act(self.conv3(x)))
+        x = self.drop4(self.act(self.conv4(x)))
+        x = self.drop5(self.pool(self.act(self.conv5(x))))
+
+        x = torch.flatten(x, 1)
+
+        x = self.drop6(self.act(self.fc1(x)))
+        x = self.drop7(self.act(self.fc2(x)))
+        return x
+
+    def get_layer_inputs(self, x):
+        """Captures the exact input representation fed INTO each parametric layer."""
+        layer_inputs = {}
+
+        # 1. Conv1 Input [B, 3, 32, 32]
+        layer_inputs["conv1"] = x.detach()
+        x = self.drop1(self.pool(self.act(self.conv1(x))))
+
+        # 2. Conv2 Input [B, 64, 16, 16]
+        layer_inputs["conv2"] = x.detach()
+        x = self.drop2(self.pool(self.act(self.conv2(x))))
+
+        # 3. Conv3 Input [B, 192, 8, 8]
+        layer_inputs["conv3"] = x.detach()
+        x = self.drop3(self.act(self.conv3(x)))
+
+        # 4. Conv4 Input [B, 384, 8, 8]
+        layer_inputs["conv4"] = x.detach()
+        x = self.drop4(self.act(self.conv4(x)))
+
+        # 5. Conv5 Input [B, 256, 8, 8]
+        layer_inputs["conv5"] = x.detach()
+        x = self.drop5(self.pool(self.act(self.conv5(x))))
+
+        # Flatten spatial feature map (256 * 4 * 4 = 4096)
+        x = torch.flatten(x, 1)
+
+        # 6. FC1 Input [B, 4096]
+        layer_inputs["fc1"] = x.detach()
+        x = self.drop6(self.act(self.fc1(x)))
+
+        # 7. FC2 Input [B, 2048]
+        layer_inputs["fc2"] = x.detach()
+        x = self.drop7(self.act(self.fc2(x)))
+
+        # 8. Classifier Input [B, 2048]
+        layer_inputs["classifier"] = x.detach()
+
+        return layer_inputs
+
+    def get_pre_activations(self, x):
+        """Captures the pre-activation outputs (h = Wx) before non-linearity."""
+        pre_activations = {}
+
+        h1 = self.conv1(x)
+        pre_activations["conv1"] = h1.detach()
+        x = self.drop1(self.pool(self.act(h1)))
+
+        h2 = self.conv2(x)
+        pre_activations["conv2"] = h2.detach()
+        x = self.drop2(self.pool(self.act(h2)))
+
+        h3 = self.conv3(x)
+        pre_activations["conv3"] = h3.detach()
+        x = self.drop3(self.act(h3))
+
+        h4 = self.conv4(x)
+        pre_activations["conv4"] = h4.detach()
+        x = self.drop4(self.act(h4))
+
+        h5 = self.conv5(x)
+        pre_activations["conv5"] = h5.detach()
+        x = self.drop5(self.pool(self.act(h5)))
+
+        x = torch.flatten(x, 1)
+
+        h_fc1 = self.fc1(x)
+        pre_activations["fc1"] = h_fc1.detach()
+        x = self.drop6(self.act(h_fc1))
+
+        h_fc2 = self.fc2(x)
+        pre_activations["fc2"] = h_fc2.detach()
+        x = self.drop7(self.act(h_fc2))
+
+        pre_activations["classifier"] = self.classifier(x).detach()
+
+        return pre_activations
+
+
 class BasicBlock(nn.Module):
     expansion = 1
 
-    def __init__(self, in_planes, planes, stride=1, bias=False):
+    def __init__(self, in_planes, planes, stride=1, bias=False, act_fn=F.relu):
         super().__init__()
+        self.act_fn = act_fn
         self.conv1 = nn.Conv2d(
             in_planes,
             planes,
@@ -254,10 +411,10 @@ class BasicBlock(nn.Module):
             )
 
     def forward(self, x):
-        out = F.relu(self.bn1(self.conv1(x)))
+        out = self.act_fn(self.bn1(self.conv1(x)))
         out = self.bn2(self.conv2(out))
         out += self.shortcut(x)
-        out = F.relu(out)
+        out = self.act_fn(out)
         return out
 
 
@@ -269,10 +426,24 @@ class ResNet18CIFAR(nn.Module):
         base_planes=64,
         bias=False,
         dropout_p=0.0,
+        activation="relu",
     ):
         super().__init__()
         self.in_planes = base_planes
         self.dropout_p = dropout_p
+        self.activation_name = activation.lower()
+
+        # Configure functional activation mapping
+        if self.activation_name == "relu":
+            self.act_fn = F.relu
+        elif self.activation_name == "tanh":
+            self.act_fn = torch.tanh
+        elif self.activation_name == "sigmoid":
+            self.act_fn = torch.sigmoid
+        else:
+            raise ValueError(
+                f"Unsupported activation: {activation}. Choose 'relu', 'tanh', or 'sigmoid'."
+            )
 
         # 1. CIFAR Stem: 3x3 Conv, stride 1, no MaxPool to preserve spatial resolution
         self.conv1 = nn.Conv2d(
@@ -314,7 +485,15 @@ class ResNet18CIFAR(nn.Module):
         strides = [stride] + [1] * (num_blocks - 1)
         layers = []
         for s in strides:
-            layers.append(block(self.in_planes, planes, stride=s, bias=bias))
+            layers.append(
+                block(
+                    self.in_planes,
+                    planes,
+                    stride=s,
+                    bias=bias,
+                    act_fn=self.act_fn,
+                )
+            )
             self.in_planes = planes * block.expansion
         return nn.Sequential(*layers)
 
@@ -324,7 +503,7 @@ class ResNet18CIFAR(nn.Module):
 
     def get_features(self, x):
         """Extracts penultimate pooled and flattened representation before the classifier."""
-        out = F.relu(self.bn1(self.conv1(x)))
+        out = self.act_fn(self.bn1(self.conv1(x)))
         out = self.layer1(out)
         out = self.layer2(out)
         out = self.layer3(out)
@@ -343,7 +522,7 @@ class ResNet18CIFAR(nn.Module):
 
         # Stem Conv1 input
         layer_inputs["conv1"] = x.detach()
-        out = F.relu(self.bn1(self.conv1(x)))
+        out = self.act_fn(self.bn1(self.conv1(x)))
 
         # Process Stages (layer1 to layer4)
         stages = [
@@ -359,7 +538,7 @@ class ResNet18CIFAR(nn.Module):
 
                 # 1. Conv1 input inside residual block
                 layer_inputs[f"{block_prefix}.conv1"] = out.detach()
-                conv1_out = F.relu(block.bn1(block.conv1(out)))
+                conv1_out = self.act_fn(block.bn1(block.conv1(out)))
 
                 # 2. Conv2 input inside residual block
                 layer_inputs[f"{block_prefix}.conv2"] = conv1_out.detach()
@@ -372,7 +551,7 @@ class ResNet18CIFAR(nn.Module):
                 else:
                     shortcut_out = block.shortcut(out)
 
-                out = F.relu(conv2_out + shortcut_out)
+                out = self.act_fn(conv2_out + shortcut_out)
 
         # Global Pooling + Classifier Input
         out_pooled = self.avgpool(out)
@@ -385,14 +564,14 @@ class ResNet18CIFAR(nn.Module):
     def get_pre_activations(self, x):
         """Captures pre-activation outputs (h = Wx) before Batch Normalization,
 
-        ReLU activations, or pooling operations.
+        non-linear activations, or pooling operations.
         """
         pre_activations = {}
 
         # Stem Conv1
         h_conv1 = self.conv1(x)
         pre_activations["conv1"] = h_conv1.detach()
-        out = F.relu(self.bn1(h_conv1))
+        out = self.act_fn(self.bn1(h_conv1))
 
         # Process Stages
         stages = [
@@ -408,7 +587,7 @@ class ResNet18CIFAR(nn.Module):
 
                 h_c1 = block.conv1(out)
                 pre_activations[f"{block_prefix}.conv1"] = h_c1.detach()
-                conv1_out = F.relu(block.bn1(h_c1))
+                conv1_out = self.act_fn(block.bn1(h_c1))
 
                 h_c2 = block.conv2(conv1_out)
                 pre_activations[f"{block_prefix}.conv2"] = h_c2.detach()
@@ -421,11 +600,330 @@ class ResNet18CIFAR(nn.Module):
                 else:
                     shortcut_out = block.shortcut(out)
 
-                out = F.relu(conv2_out + shortcut_out)
+                out = self.act_fn(conv2_out + shortcut_out)
 
         out_pooled = self.avgpool(out)
         out_flat = torch.flatten(out_pooled, 1)
         out_flat = self.dropout(out_flat)
 
         pre_activations["classifier"] = self.classifier(out_flat).detach()
+        return pre_activations
+
+    def freeze_bn_stats(self):
+        """Freezes running stats and affine parameters across all BatchNorm layers."""
+        for m in self.modules():
+            if isinstance(m, nn.BatchNorm2d):
+                m.eval()
+                m.track_running_stats = False
+                if m.weight is not None:
+                    m.weight.requires_grad = False
+                if m.bias is not None:
+                    m.bias.requires_grad = False
+
+
+class VGG11(nn.Module):
+    """Configuration A (8 Conv + 3 FC) VGG-11 architecture.
+
+    Maintains identical helper methods for capturing layer inputs and pre-activations
+    for GPM Gram matrix updates and empirical spectral analysis.
+    """
+
+    def __init__(
+        self,
+        num_classes=100,
+        activation="relu",
+        bias=False,
+        use_dropout=False,
+    ):
+        super().__init__()
+        self.bias = bias
+        self.use_dropout = use_dropout
+        self.activation_name = activation.lower()
+
+        if self.activation_name == "relu":
+            self.act = F.relu
+        elif self.activation_name == "tanh":
+            self.act = torch.tanh
+        else:
+            raise ValueError(
+                f"Unsupported activation: {activation}. Choose 'relu' or 'tanh'."
+            )
+
+        # Block 1: Conv1 (3x224x224 -> 64x224x224 -> MaxPool 64x112x112)
+        self.conv1 = nn.Conv2d(3, 64, kernel_size=3, stride=1, padding=1, bias=bias)
+        self.drop1 = nn.Dropout(0.2) if use_dropout else nn.Identity()
+
+        # Block 2: Conv2 (64x112x112 -> 128x112x112 -> MaxPool 128x56x56)
+        self.conv2 = nn.Conv2d(64, 128, kernel_size=3, stride=1, padding=1, bias=bias)
+        self.drop2 = nn.Dropout(0.2) if use_dropout else nn.Identity()
+
+        # Block 3: Conv3, Conv4 (128x56x56 -> 256x56x56 -> 256x56x56 -> MaxPool 256x28x28)
+        self.conv3 = nn.Conv2d(128, 256, kernel_size=3, stride=1, padding=1, bias=bias)
+        self.drop3 = nn.Dropout(0.2) if use_dropout else nn.Identity()
+        self.conv4 = nn.Conv2d(256, 256, kernel_size=3, stride=1, padding=1, bias=bias)
+        self.drop4 = nn.Dropout(0.2) if use_dropout else nn.Identity()
+
+        # Block 4: Conv5, Conv6 (256x28x28 -> 512x28x28 -> 512x28x28 -> MaxPool 512x14x14)
+        self.conv5 = nn.Conv2d(256, 512, kernel_size=3, stride=1, padding=1, bias=bias)
+        self.drop5 = nn.Dropout(0.2) if use_dropout else nn.Identity()
+        self.conv6 = nn.Conv2d(512, 512, kernel_size=3, stride=1, padding=1, bias=bias)
+        self.drop6 = nn.Dropout(0.2) if use_dropout else nn.Identity()
+
+        # Block 5: Conv7, Conv8 (512x14x14 -> 512x14x14 -> 512x14x14 -> MaxPool 512x7x7)
+        self.conv7 = nn.Conv2d(512, 512, kernel_size=3, stride=1, padding=1, bias=bias)
+        self.drop7 = nn.Dropout(0.2) if use_dropout else nn.Identity()
+        self.conv8 = nn.Conv2d(512, 512, kernel_size=3, stride=1, padding=1, bias=bias)
+        self.drop8 = nn.Dropout(0.2) if use_dropout else nn.Identity()
+
+        # Spatial pooling across stages (2x2, stride 2)
+        self.pool = nn.MaxPool2d(kernel_size=2, stride=2)
+
+        # Classifier: 512 * 7 * 7 = 25088 -> 4096 -> 4096 -> num_classes
+        self.fc1 = nn.Linear(512 * 7 * 7, 4096, bias=bias)
+        self.drop_fc1 = nn.Dropout(0.5) if use_dropout else nn.Identity()
+
+        self.fc2 = nn.Linear(4096, 4096, bias=bias)
+        self.drop_fc2 = nn.Dropout(0.5) if use_dropout else nn.Identity()
+
+        self.classifier = nn.Linear(4096, num_classes, bias=True)
+
+    def forward(self, x):
+        features = self.get_features(x)
+        return self.classifier(features)
+
+    def get_features(self, x):
+        """Extracts penultimate representations (after FC2 post-activations)."""
+        # Block 1
+        x = self.drop1(self.pool(self.act(self.conv1(x))))
+        # Block 2
+        x = self.drop2(self.pool(self.act(self.conv2(x))))
+        # Block 3
+        x = self.drop3(self.act(self.conv3(x)))
+        x = self.drop4(self.pool(self.act(self.conv4(x))))
+        # Block 4
+        x = self.drop5(self.act(self.conv5(x)))
+        x = self.drop6(self.pool(self.act(self.conv6(x))))
+        # Block 5
+        x = self.drop7(self.act(self.conv7(x)))
+        x = self.drop8(self.pool(self.act(self.conv8(x))))
+
+        x = torch.flatten(x, 1)
+
+        x = self.drop_fc1(self.act(self.fc1(x)))
+        x = self.drop_fc2(self.act(self.fc2(x)))
+        return x
+
+    def get_layer_inputs(self, x):
+        """Captures the exact input representation fed INTO each parametric layer."""
+        layer_inputs = {}
+
+        # 1. Conv1 Input [B, 3, 224, 224]
+        layer_inputs["conv1"] = x.detach()
+        x = self.drop1(self.pool(self.act(self.conv1(x))))
+
+        # 2. Conv2 Input [B, 64, 112, 112]
+        layer_inputs["conv2"] = x.detach()
+        x = self.drop2(self.pool(self.act(self.conv2(x))))
+
+        # 3. Conv3 Input [B, 128, 56, 56]
+        layer_inputs["conv3"] = x.detach()
+        x = self.drop3(self.act(self.conv3(x)))
+
+        # 4. Conv4 Input [B, 256, 56, 56]
+        layer_inputs["conv4"] = x.detach()
+        x = self.drop4(self.pool(self.act(self.conv4(x))))
+
+        # 5. Conv5 Input [B, 256, 28, 28]
+        layer_inputs["conv5"] = x.detach()
+        x = self.drop5(self.act(self.conv5(x)))
+
+        # 6. Conv6 Input [B, 512, 28, 28]
+        layer_inputs["conv6"] = x.detach()
+        x = self.drop6(self.pool(self.act(self.conv6(x))))
+
+        # 7. Conv7 Input [B, 512, 14, 14]
+        layer_inputs["conv7"] = x.detach()
+        x = self.drop7(self.act(self.conv7(x)))
+
+        # 8. Conv8 Input [B, 512, 14, 14]
+        layer_inputs["conv8"] = x.detach()
+        x = self.drop8(self.pool(self.act(self.conv8(x))))
+
+        # Flatten spatial feature map (512 * 7 * 7 = 25088)
+        x = torch.flatten(x, 1)
+
+        # 9. FC1 Input [B, 25088]
+        layer_inputs["fc1"] = x.detach()
+        x = self.drop_fc1(self.act(self.fc1(x)))
+
+        # 10. FC2 Input [B, 4096]
+        layer_inputs["fc2"] = x.detach()
+        x = self.drop_fc2(self.act(self.fc2(x)))
+
+        # 11. Classifier Input [B, 4096]
+        layer_inputs["classifier"] = x.detach()
+
+        return layer_inputs
+
+    def get_pre_activations(self, x):
+        """Captures the pre-activation outputs (h = Wx) before non-linearity."""
+        pre_activations = {}
+
+        # Block 1
+        h1 = self.conv1(x)
+        pre_activations["conv1"] = h1.detach()
+        x = self.drop1(self.pool(self.act(h1)))
+
+        # Block 2
+        h2 = self.conv2(x)
+        pre_activations["conv2"] = h2.detach()
+        x = self.drop2(self.pool(self.act(h2)))
+
+        # Block 3
+        h3 = self.conv3(x)
+        pre_activations["conv3"] = h3.detach()
+        x = self.drop3(self.act(h3))
+
+        h4 = self.conv4(x)
+        pre_activations["conv4"] = h4.detach()
+        x = self.drop4(self.pool(self.act(h4)))
+
+        # Block 4
+        h5 = self.conv5(x)
+        pre_activations["conv5"] = h5.detach()
+        x = self.drop5(self.act(h5))
+
+        h6 = self.conv6(x)
+        pre_activations["conv6"] = h6.detach()
+        x = self.drop6(self.pool(self.act(h6)))
+
+        # Block 5
+        h7 = self.conv7(x)
+        pre_activations["conv7"] = h7.detach()
+        x = self.drop7(self.act(h7))
+
+        h8 = self.conv8(x)
+        pre_activations["conv8"] = h8.detach()
+        x = self.drop8(self.pool(self.act(h8)))
+
+        # Classifier Flatten
+        x = torch.flatten(x, 1)
+
+        h_fc1 = self.fc1(x)
+        pre_activations["fc1"] = h_fc1.detach()
+        x = self.drop_fc1(self.act(h_fc1))
+
+        h_fc2 = self.fc2(x)
+        pre_activations["fc2"] = h_fc2.detach()
+        x = self.drop_fc2(self.act(h_fc2))
+
+        pre_activations["classifier"] = self.classifier(x).detach()
+
+        return pre_activations
+
+
+class DeepCNN(nn.Module):
+    """Deep plain CNN architecture designed for testing deep signal propagation
+
+    and rank collapse across convolutional layers without dense bottleneck
+    artifacts.
+    """
+
+    def __init__(
+        self,
+        num_classes=100,
+        in_channels=3,
+        hidden_channels=128,
+        num_conv_layers=12,
+        activation="tanh",
+        bias=False,
+        dropout_p=0.0,
+    ):
+        super().__init__()
+        self.num_classes = num_classes
+        self.hidden_channels = hidden_channels
+        self.num_conv_layers = num_conv_layers
+        self.bias = bias
+        self.dropout_p = dropout_p
+        self.activation_name = activation.lower()
+
+        if self.activation_name == "relu":
+            self.act = F.relu
+        elif self.activation_name == "tanh":
+            self.act = torch.tanh
+        else:
+            raise ValueError(
+                f"Unsupported activation: {activation}. Choose 'relu' or 'tanh'."
+            )
+
+        self.convs = nn.ModuleList()
+        self.drops = nn.ModuleList() if dropout_p > 0.0 else None
+
+        # Build homogeneous conv backbone (kernel_size=3, padding=1 keeps spatial dims constant)
+        for i in range(num_conv_layers):
+            c_in = in_channels if i == 0 else hidden_channels
+            c_out = hidden_channels
+            self.convs.append(
+                nn.Conv2d(
+                    c_in,
+                    c_out,
+                    kernel_size=3,
+                    stride=1,
+                    padding=1,
+                    bias=self.bias,
+                )
+            )
+            if self.dropout_p > 0.0:
+                self.drops.append(nn.Dropout2d(dropout_p))
+
+        # Global Average Pooling eliminates the wide parameter bottleneck
+        self.pool = nn.AdaptiveAvgPool2d((1, 1))
+
+        # Classification Head: bias=True for Task-IL affine separation
+        self.classifier = nn.Linear(hidden_channels, num_classes, bias=True)
+
+    def forward(self, x):
+        features = self.get_features(x)
+        return self.classifier(features)
+
+    def get_features(self, x):
+        """Passes signal through the convolutional chain and extracts pooled embeddings."""
+        for i in range(self.num_conv_layers):
+            x = self.act(self.convs[i](x))
+            if self.drops is not None:
+                x = self.drops[i](x)
+
+        x = self.pool(x)
+        x = torch.flatten(x, 1)
+        return x
+
+    def get_layer_inputs(self, x):
+        """Captures input fed INTO each parametric layer for post-hoc analysis/GPM."""
+        layer_inputs = {}
+        curr = x
+
+        for i in range(self.num_conv_layers):
+            layer_inputs[f"conv{i + 1}"] = curr.detach()
+            curr = self.act(self.convs[i](curr))
+            if self.drops is not None:
+                curr = self.drops[i](curr)
+
+        curr_pooled = torch.flatten(self.pool(curr), 1)
+        layer_inputs["classifier"] = curr_pooled.detach()
+        return layer_inputs
+
+    def get_pre_activations(self, x):
+        """Captures pre-activations (h = Wx) before the non-linear activation function."""
+        pre_activations = {}
+        curr = x
+
+        for i in range(self.num_conv_layers):
+            h = self.convs[i](curr)
+            pre_activations[f"conv{i + 1}"] = h.detach()
+            curr = self.act(h)
+            if self.drops is not None:
+                curr = self.drops[i](curr)
+
+        curr_pooled = torch.flatten(self.pool(curr), 1)
+        pre_activations["classifier"] = self.classifier(curr_pooled).detach()
         return pre_activations
